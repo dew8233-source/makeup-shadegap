@@ -15,6 +15,7 @@ RAW = "data/allShades.csv"
 DARK_MAX = 50    # L* below 50  = dark shade
 LIGHT_MIN = 70   # L* above 70  = light shade
 MIN_SHADES = 5   # products with fewer shades are left out of the gap chart
+N_BOOT = 1000    # bootstrap resamples for the 95% interval on each median
 
 
 # ---------- color conversion: hex -> sRGB -> XYZ (D65) -> CIELAB ----------
@@ -107,10 +108,13 @@ def main():
     df["a"] = [round(v[1], 2) for v in lab]
     df["b"] = [round(v[2], 2) for v in lab]
     df["band"] = df["L"].apply(band)
+    # undertone: hue angle (0 deg = red/pink, 90 deg = yellow) and chroma (color strength)
+    df["hue"] = np.round(np.degrees(np.arctan2(df["b"], df["a"])), 1)
+    df["chroma"] = np.round(np.hypot(df["a"], df["b"]), 2)
     df["shade_label"] = df["description"].fillna(df["specific"]).fillna("")
     df["product_id"] = df["brand"] + " | " + df["product"]
 
-    shades = df[["product_id", "brand", "product", "shade_label", "hex", "L", "a", "b", "band"]]
+    shades = df[["product_id", "brand", "product", "shade_label", "hex", "L", "a", "b", "hue", "chroma", "band"]]
     shades.to_csv("data/shades_clean.csv", index=False)
 
     # 5. Gaps: sort each product's shades light->dark, measure CIEDE2000 between neighbors
@@ -134,7 +138,28 @@ def main():
     gaps = pd.DataFrame(rows)
     gaps.to_csv("data/gaps.csv", index=False)
 
-    # 6. Summary printed for the report
+    # 6. Median gap per band with a 95% interval.
+    #    Products are resampled (cluster bootstrap) because pairs from the same product are not independent.
+    rng = np.random.default_rng(42)
+    pids = gaps["product_id"].unique()
+    by_pid = {pid: g for pid, g in gaps.groupby("product_id")}
+    boot = {(m, b): [] for m in ("gap_de2000", "gap_dL") for b in ("dark", "medium", "light")}
+    for _ in range(N_BOOT):
+        sample = pd.concat([by_pid[p] for p in rng.choice(pids, size=len(pids), replace=True)])
+        med_s = sample.groupby("band")[["gap_de2000", "gap_dL"]].median()
+        for (m, b) in boot:
+            if b in med_s.index:
+                boot[(m, b)].append(med_s.loc[b, m])
+    rows = []
+    for (m, b), vals in boot.items():
+        sub = gaps.loc[gaps["band"] == b, m]
+        rows.append({"metric": m, "band": b, "median": round(sub.median(), 3),
+                     "ci_low": round(np.percentile(vals, 2.5), 3), "ci_high": round(np.percentile(vals, 97.5), 3),
+                     "pairs": len(sub)})
+    summary = pd.DataFrame(rows)
+    summary.to_csv("data/band_summary.csv", index=False)
+
+    # 7. Summary printed for the report
     per_brand_dark = shades.groupby("brand")["band"].apply(lambda s: (s == "dark").sum())
     med = gaps.groupby("band")["gap_de2000"].median()
     print(f"raw rows: {n_raw}   after cleaning: {n_clean}")
@@ -150,6 +175,12 @@ def main():
     print("median lightness step (delta L*) by band:")
     print(mdl.round(2).to_string())
     print(f"dark / light gap ratio (delta L*): {mdl['dark'] / mdl['light']:.2f}")
+    print("median gap with 95% bootstrap interval:")
+    print(summary.to_string(index=False))
+    print("undertone (hue angle) spread by lightness band, 5th-95th percentile:")
+    for b in ("dark", "medium", "light"):
+        h = shades.loc[shades["band"] == b, "hue"]
+        print(f"  {b}: {h.quantile(.05):.0f} to {h.quantile(.95):.0f} deg (width {h.quantile(.95) - h.quantile(.05):.0f})")
 
 
 if __name__ == "__main__":
